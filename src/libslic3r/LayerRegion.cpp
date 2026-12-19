@@ -167,6 +167,17 @@ void LayerRegion::make_perimeters(const SurfaceCollection &slices, const LayerRe
         g.lower_slices = &lower_slices;
     }
 
+    // ORCA: the other regions on this layer that differ from this one only in the number of walls. No walls are
+    // generated along the edges shared with them, and the infill reaches these edges.
+    ExPolygons other_region_slices;
+    for (const LayerRegion *other : this->layer()->regions())
+        if (other->region().config().wall_loops != region_config.wall_loops &&
+            other->region().gradient_volume_id() == this->region().gradient_volume_id() &&
+            Layer::is_perimeter_compatible(*this->layer()->object()->print(), this->region(), other->region(), true))
+            append(other_region_slices, to_expolygons(other->slices.surfaces));
+    if (! other_region_slices.empty())
+        g.other_region_slices = &other_region_slices;
+
     if (this->layer()->object()->config().wall_generator.value == PerimeterGeneratorType::Arachne && !spiral_mode)
         g.process_arachne();
     else

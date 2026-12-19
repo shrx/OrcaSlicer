@@ -17,6 +17,8 @@
 #include "../Polygon.hpp"
 #include "../PrintConfig.hpp"
 
+namespace Slic3r::AABBTreeLines { template<typename LineType> class LinesDistancer; }
+
 namespace Slic3r::Arachne
 {
 
@@ -67,6 +69,16 @@ public:
      * \return a reference to the toolpaths
      */
     const std::vector<VariableWidthLines> &getToolPaths();
+
+    /*!
+     * ORCA: \p boundary encloses the other regions. The edges of the outline with another region within \p tolerance
+     * outside them get no walls, the walls of the other edges end where they reach them. Call before generate().
+     */
+    void setLimitBoundary(const AABBTreeLines::LinesDistancer<Line> *boundary, coord_t tolerance)
+    {
+        limit_boundary  = boundary;
+        limit_tolerance = tolerance;
+    }
 
     /*!
      * Compute the inner contour of the walls. This contour indicates where the walled area ends and its infill begins.
@@ -146,6 +158,8 @@ private:
     std::vector<VariableWidthLines> toolpaths; //<! The generated toolpaths
     Polygons inner_contour;  //<! The inner contour of the generated toolpaths
     const WallToolPathsParams m_params;
+    const AABBTreeLines::LinesDistancer<Line> *limit_boundary = nullptr; //<! ORCA: see setLimitBoundary()
+    coord_t limit_tolerance = 0;
 };
 
 } // namespace Slic3r::Arachne

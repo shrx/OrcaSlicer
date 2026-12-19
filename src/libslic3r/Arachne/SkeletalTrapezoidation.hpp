@@ -23,6 +23,7 @@
 #include "libslic3r/Point.hpp"
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/libslic3r.h"
+#include "libslic3r/AABBTreeLines.hpp"
 
 //#define ARACHNE_DEBUG
 //#define ARACHNE_DEBUG_VORONOI
@@ -103,6 +104,10 @@ public:
      * \param beading_propagation_transition_dist When there are different
      * beadings propagated from below and from above, use this transitioning
      * distance.
+     * \param limit_boundary ORCA: Encloses the other regions, or null. The edges of the outline with another region
+     * within \p limit_tolerance outside them get no walls, the walls of the other edges end where they reach them.
+     * \param limit_tolerance ORCA: See \p limit_boundary.
+     * \param limit_inset_count ORCA: The number of walls.
      */
     SkeletalTrapezoidation(const Polygons& polys,
                            const BeadingStrategy& beading_strategy,
@@ -110,7 +115,10 @@ public:
     , coord_t discretization_step_size
     , coord_t transition_filter_dist
     , coord_t allowed_filter_deviation
-    , coord_t beading_propagation_transition_dist);
+    , coord_t beading_propagation_transition_dist
+    , const AABBTreeLines::LinesDistancer<Line> *limit_boundary = nullptr
+    , coord_t limit_tolerance = 0
+    , size_t limit_inset_count = 0);
 
     /*!
      * A skeletal graph through the polygons that we need to fill with beads.
@@ -551,6 +559,163 @@ protected:
      * Genrate small segments for local maxima where the beading would only result in a single bead
      */
     void generateLocalMaximaSingleBeads();
+
+    // ORCA: walls only along the edges bordering air, see the constructor.
+    // The outline and its quads are split where the outline starts or stops bordering another region (the limit).
+    // In the quads next to the limit, each usual wall reaching them goes on at its distance from the walled edges, and
+    // the infill boundary also runs along the limit. Where no usual wall comes, a wall lies at its nominal distance.
+    // Walls end where they no longer fit.
+
+    /*!
+     * ORCA: Normal: the usual walls. OneSided: a walled source facing a source on the limit, or with the usual beads
+     * spread up to the limit. Limit: the source is on the limit.
+     */
+    enum class QuadKind { Normal, OneSided, Limit };
+
+    /*!
+     * ORCA: A line next to the limit: a wall, the middle wall of an odd number of walls, or the infill boundary.
+     */
+    enum class LineKind { Wall, Odd, Boundary };
+
+    /*!
+     * ORCA: A part of an edge of the outline, walled or on the limit. The parts of a polygon form a ring.
+     */
+    struct OutlinePart
+    {
+        Line   line;
+        bool   walled;
+        size_t prev;
+        size_t next;
+    };
+
+    /*!
+     * ORCA: A line next to the limit and where it starts.
+     */
+    struct LimitLine
+    {
+        Point    start;
+        Vec2d    dir     = Vec2d::Zero(); //!< Into the quads next to the limit. A middle wall starts along it.
+        size_t   source  = 0;             //!< The walled part the line keeps its distance from, index into walled_lines.
+        double   dist    = 0.;
+        coord_t  width   = 0;
+        size_t   index   = 0;
+        LineKind kind    = LineKind::Wall;
+        int      side    = 1;     //!< A wall or infill boundary goes with the walled part on the left (1) or right (-1).
+        bool     used    = false;
+    };
+
+    /*!
+     * ORCA: Split \p polys where they start or stop bordering another region, into outline_parts and segment_splits.
+     */
+    void splitOutline(const Polygons &polys);
+
+    /*!
+     * ORCA: Whether another region lies just outside the outline at \p p, in the direction \p outward.
+     */
+    bool otherRegionOutside(const Point &p, const Vec2d &outward) const;
+
+    /*!
+     * ORCA: Add the points of \p vd_edge right above the splits of its source segments to \p discretized, so that the
+     * quads are split there too.
+     */
+    void addSplitPoints(const VD::edge_type &vd_edge, const std::vector<Segment> &segments, Points &discretized) const;
+
+    /*!
+     * ORCA: The source of the quad of \p edge.
+     */
+    Line quadSource(const edge_t *edge) const;
+
+    /*!
+     * ORCA: Whether the source of the quad of \p edge is on the limit. A vertex of the parts is if both parts are.
+     */
+    bool sourceOnLimit(const edge_t *edge) const;
+
+    /*!
+     * ORCA: Find the parts of the outline and the kind of each quad.
+     */
+    void classifyQuads();
+
+    /*!
+     * ORCA: The kind of the quad of \p edge.
+     */
+    QuadKind quadKind(const edge_t *edge) const;
+
+    /*!
+     * ORCA: Distance from \p p to the nearest walled part.
+     */
+    double wallDistance(const Point &p) const;
+
+    /*!
+     * ORCA: Distance from \p p to the nearest part on the limit.
+     */
+    double limitDistance(const Point &p) const;
+
+    /*!
+     * ORCA: Whether \p p is in the quads next to the limit.
+     */
+    bool inLimitArea(const Point &p) const;
+
+    /*!
+     * ORCA: The point of the walled part \p source nearest to \p p. Where another walled part is clearly nearer,
+     * \p source becomes that one.
+     */
+    Vec2d footOn(const Point &p, size_t &source) const;
+
+    /*!
+     * ORCA: Whether a wall at \p p, at the distance \p dist from its walled part with the nearest point \p foot,
+     * leaves room for the walls of an opposite walled part. Each keeps to its half of the width between the two.
+     */
+    bool wallFits(const Point &p, const Vec2d &foot, double dist, coord_t width) const;
+
+    /*!
+     * ORCA: Whether \p p is about midway between two opposite walled parts, about \p dist from each. Gives the point
+     * midway in \p middle and the direction along the middle in \p along.
+     */
+    bool onRidge(const Point &p, double dist, coord_t width, Point &middle, Vec2d &along) const;
+
+    /*!
+     * ORCA: Whether two walled parts on opposite sides of \p p are both about \p dist away.
+     */
+    bool opposedWalls(const Point &p, double dist) const;
+
+    /*!
+     * ORCA: The infill boundary along the limit from \p hit, in the direction of the outline if \p forward, until the
+     * walled parts come closer than \p dist at \p leave. \p leave_source is the walled part nearest there. Adds the
+     * points to \p points. False if it does not leave the limit.
+     */
+    bool walkLimit(const Point &hit, double dist, bool forward, Points &points, Point &leave, size_t &leave_source) const;
+
+    /*!
+     * ORCA: The points of \p line until it ends. It also ends near \p avoid, unless null. \p left_area tells whether
+     * it ended by leaving the quads next to the limit, \p first_goes whether its first step went on, \p end_source
+     * the walled part it kept its distance from at the end.
+     */
+    Points traceLimitLine(const LimitLine &line, const AABBTreeLines::LinesDistancer<Line> *avoid, double avoid_dist, bool &left_area,
+                          bool *first_goes = nullptr, size_t *end_source = nullptr) const;
+
+    /*!
+     * ORCA: Add \p points of \p line, which follow line.side, as a toolpath. A wall or infill boundary gets the walled
+     * parts on the left.
+     */
+    void addLimitLine(Points points, const LimitLine &line);
+
+    /*!
+     * ORCA: Generate the walls and the infill boundary in the quads next to the limit.
+     */
+    void generateLimitWalls();
+
+    const AABBTreeLines::LinesDistancer<Line> *limit_boundary = nullptr; //!< ORCA: see the constructor
+    coord_t limit_tolerance = 0;
+    size_t limit_inset_count = 0;
+    AABBTreeLines::LinesDistancer<Line> input_lines; //!< ORCA: the edges of the outline
+    std::vector<Points> segment_splits; //!< ORCA: for each edge of the outline, where it starts or stops bordering another region
+    std::vector<OutlinePart> outline_parts; //!< ORCA: the outline split at segment_splits
+    AABBTreeLines::LinesDistancer<Line> outline_lines; //!< ORCA: the lines of outline_parts, in the same order
+    AABBTreeLines::LinesDistancer<Line> walled_lines; //!< ORCA: the walled parts
+    AABBTreeLines::LinesDistancer<Line> limit_lines; //!< ORCA: the parts on the limit
+    ankerl::unordered_dense::map<const edge_t*, QuadKind> quad_kinds; //!< ORCA: by the first edge of the quad
+    AABBTreeLines::LinesDistancer<Line> limit_area; //!< ORCA: the boundary of the quads that are not Normal
+    std::vector<std::pair<coord_t, coord_t>> one_sided_beads; //!< ORCA: nominal distance and width of each wall, the last one is the infill boundary
 };
 
 } // namespace Slic3r::Arachne

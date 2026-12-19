@@ -559,7 +559,10 @@ const std::vector<VariableWidthLines> &WallToolPaths::generate()
         discretization_step_size,
         transition_filter_dist,
         allowed_filter_deviation,
-        wall_transition_length
+        wall_transition_length,
+        limit_boundary,
+        limit_tolerance,
+        inset_count
     );
     wall_maker.generateToolpaths(toolpaths);
 

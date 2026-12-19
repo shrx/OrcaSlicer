@@ -2667,6 +2667,13 @@ void PerimeterGenerator::process_arachne()
     process_no_bridge(all_surfaces, perimeter_spacing, ext_perimeter_width);
     // BBS: don't simplify too much which influence arc fitting when export gcode if arc_fitting is enabled
     double surface_simplify_resolution = (print_config->enable_arc_fitting.value == ArcFittingMode::Enabled && !this->has_fuzzy_skin) ? 0.2 * m_scaled_resolution : m_scaled_resolution;
+    // ORCA: boundary of the other regions.
+    std::optional<AABBTreeLines::LinesDistancer<Line>> other_region_boundary;
+    BoundingBox                                        other_region_bbox;
+    if (this->other_region_slices != nullptr && ! this->other_region_slices->empty()) {
+        other_region_boundary.emplace(to_lines(*this->other_region_slices));
+        other_region_bbox = get_extents(*this->other_region_slices);
+    }
     // ORCA: neither one-wall option has a surface to act on without the shell behind it, see
     // has_top_shell_layers() / has_bottom_shell_layers(). Gated here so every use below - including the
     // topmost and first layers - sees the same answer.
@@ -2708,6 +2715,9 @@ void PerimeterGenerator::process_arachne()
                 loop_number = 0;
         
             auto apply_precise_outer_wall = config->precise_outer_wall && config->wall_sequence == WallSequence::InnerOuter;
+            // ORCA: how far the outline is moved in.
+            const coord_t outline_inset = apply_precise_outer_wall ? coord_t(ext_perimeter_width - ext_perimeter_spacing)
+                                                                   : coord_t(ext_perimeter_width / 2. - ext_perimeter_spacing / 2.);
             // Orca: properly adjust offset for the outer wall if precise_outer_wall is enabled.
             ExPolygons last = offset_ex(surface.expolygon.simplify_p(surface_simplify_resolution),
                            apply_precise_outer_wall? -float(ext_perimeter_width - ext_perimeter_spacing )
@@ -2721,6 +2731,18 @@ void PerimeterGenerator::process_arachne()
             if (apply_precise_outer_wall)
                wall_0_inset = -coord_t(ext_perimeter_width / 2 - ext_perimeter_spacing / 2);
 
+            // ORCA: does this island border another region? The tolerance covers the inset and the simplification
+            // of the outline passed to Arachne.
+            const coord_t other_region_tolerance = (ext_perimeter_width - ext_perimeter_spacing) + input_params.wall_maximum_deviation +
+                                                   coord_t(surface_simplify_resolution) + scaled<coord_t>(0.01);
+            bool borders_other_region = false;
+            if (other_region_boundary) {
+                BoundingBox bbox = get_extents(surface.expolygon);
+                bbox.offset(other_region_tolerance);
+                borders_other_region = bbox.overlap(other_region_bbox) &&
+                    ! intersection_ex(offset_ex(surface.expolygon, float(other_region_tolerance)), *this->other_region_slices).empty();
+            }
+
             //PS: One wall top surface for Arachne
             ExPolygons top_expolygons;
             // Calculate how many inner loops remain when TopSurfaces is selected.
@@ -2731,10 +2753,12 @@ void PerimeterGenerator::process_arachne()
                 loop_number = 0;
 
             Arachne::WallToolPathsParams input_params_tmp = input_params;
-        
+
             Polygons   last_p = to_polygons(last);
             Arachne::WallToolPaths wallToolPaths(last_p, bead_width_0, perimeter_spacing, coord_t(loop_number + 1),
                                                    wall_0_inset, layer_height, input_params_tmp);
+            if (borders_other_region)
+                wallToolPaths.setLimitBoundary(&*other_region_boundary, other_region_tolerance);
             std::vector<Arachne::VariableWidthLines>   perimeters = wallToolPaths.getToolPaths();
             ExPolygons  infill_contour = union_ex(wallToolPaths.getInnerContour());
 
@@ -2795,6 +2819,8 @@ void PerimeterGenerator::process_arachne()
                     if (full_perimeters_generated)
                         return;
                     Arachne::WallToolPaths full_tool_paths(last_p, bead_width_0, perimeter_spacing, coord_t(inner_loop_number + 2), wall_0_inset, layer_height, input_params_tmp);
+                    if (borders_other_region)
+                        full_tool_paths.setLimitBoundary(&*other_region_boundary, other_region_tolerance);
                     full_perimeters           = full_tool_paths.getToolPaths();
                     full_inner_contour        = full_tool_paths.getInnerContour();
                     full_perimeters_generated = true;
@@ -2807,7 +2833,8 @@ void PerimeterGenerator::process_arachne()
                 // Walls closer than outer_wall_tolerance count as the same wall: a widened bead's centerline moves by half
                 // the width added, and only beads widened by more than twice the tolerance are looked for.
                 const coord_t outer_wall_tolerance = bead_width_0 / 10;
-                if (widest_bead(perimeters) > bead_width_0 + 2 * outer_wall_tolerance) {
+                // ORCA: not next to another region, where the infill boundary below would stop short of the shared edges.
+                if (! borders_other_region && widest_bead(perimeters) > bead_width_0 + 2 * outer_wall_tolerance) {
                     // The single wall pass's inner contour where it widens no bead: inside nominal width outer walls.
                     const ExPolygons nominal_infill_contour = offset_ex(last, -float(bead_width_0 + wall_0_inset));
                     bool             nominal_uncovered      = false;
@@ -2836,6 +2863,8 @@ void PerimeterGenerator::process_arachne()
                                                                                                    : diff_ex(infill_contour, top_expolygons),
                                                                               wall_0_inset));
                     Arachne::WallToolPaths inner_wall_tool_paths(inner_region, perimeter_spacing, perimeter_spacing, coord_t(inner_loop_number + 1), 0, layer_height, input_params_tmp);
+                    if (borders_other_region)
+                        inner_wall_tool_paths.setLimitBoundary(&*other_region_boundary, other_region_tolerance);
                     std::vector<Arachne::VariableWidthLines> inner_perimeters = inner_wall_tool_paths.getToolPaths();
 
                     if (clip_walls_over_top) {
@@ -3125,6 +3154,9 @@ void PerimeterGenerator::process_arachne()
                 inset = coord_t(scale_(this->config->top_bottom_infill_wall_overlap.get_abs_value(unscale<double>(inset))));
             else
                 inset = coord_t(scale_(this->config->infill_wall_overlap.get_abs_value(unscale<double>(inset))));
+            // ORCA: next to another region the infill reaches the edge of the slice, where it joins the infill of that region.
+            if (borders_other_region)
+                inset = std::max(inset, outline_inset);
         
             // simplify infill contours according to resolution
             Polygons pp;

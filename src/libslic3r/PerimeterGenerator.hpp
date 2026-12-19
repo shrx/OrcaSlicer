@@ -89,6 +89,9 @@ public:
     const ExPolygons            *upper_slices;
     const SurfaceCollection     *upper_slices_same_region;
     const ExPolygons            *lower_slices;
+    // ORCA: slices of the other regions on this layer that differ from this one only in the number of walls, or null.
+    // No walls are generated along the edges shared with them, and the infill reaches these edges.
+    const ExPolygons            *other_region_slices = nullptr;
     double                       layer_height;
     int                          layer_id;
     coordf_t                     slice_z;

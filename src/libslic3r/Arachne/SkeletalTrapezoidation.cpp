@@ -17,7 +17,10 @@
 #include <cassert>
 #include <cstdlib>
 #include <vector>
+#include <map>
 
+#include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/Polygon.hpp"
@@ -245,13 +248,17 @@ Points SkeletalTrapezoidation::discretize(const VD::edge_type& vd_edge, const st
     bool point_right = right_cell->contains_point();
     if ((!point_left && !point_right) || vd_edge.is_secondary()) // Source vert is directly connected to source segment
     {
-        return Points({ start, end });
+        Points ret({ start, end });
+        addSplitPoints(vd_edge, segments, ret); // ORCA
+        return ret;
     }
     else if (point_left != point_right) //This is a parabolic edge between a point and a line.
     {
         Point          p = Geometry::VoronoiUtils::get_source_point(*(point_left ? left_cell : right_cell), segments.begin(), segments.end());
         const Segment& s = Geometry::VoronoiUtils::get_source_segment(*(point_left ? right_cell : left_cell), segments.begin(), segments.end());
-        return Geometry::VoronoiUtils::discretize_parabola(p, s, start, end, discretization_step_size, transitioning_angle);
+        Points ret = Geometry::VoronoiUtils::discretize_parabola(p, s, start, end, discretization_step_size, transitioning_angle);
+        addSplitPoints(vd_edge, segments, ret); // ORCA
+        return ret;
     }
     else //This is a straight edge between two points.
     {
@@ -342,13 +349,18 @@ Points SkeletalTrapezoidation::discretize(const VD::edge_type& vd_edge, const st
 SkeletalTrapezoidation::SkeletalTrapezoidation(const Polygons& polys, const BeadingStrategy& beading_strategy,
                                                double transitioning_angle, coord_t discretization_step_size,
                                                coord_t transition_filter_dist, coord_t allowed_filter_deviation,
-                                               coord_t beading_propagation_transition_dist
+                                               coord_t beading_propagation_transition_dist,
+                                               const AABBTreeLines::LinesDistancer<Line> *limit_boundary,
+                                               coord_t limit_tolerance, size_t limit_inset_count
     ): transitioning_angle(transitioning_angle),
     discretization_step_size(discretization_step_size),
     transition_filter_dist(transition_filter_dist),
     allowed_filter_deviation(allowed_filter_deviation),
     beading_propagation_transition_dist(beading_propagation_transition_dist),
-    beading_strategy(beading_strategy)
+    beading_strategy(beading_strategy),
+    limit_boundary(limit_boundary),
+    limit_tolerance(limit_tolerance),
+    limit_inset_count(limit_inset_count)
 {
     constructFromPolygons(polys);
 }
@@ -369,6 +381,8 @@ void SkeletalTrapezoidation::constructFromPolygons(const Polygons& polys)
 
     vd_edge_to_he_edge.clear();
     vd_node_to_he_node.clear();
+    // ORCA: before the Voronoi diagram, whose edges discretize() splits at the splits of the outline.
+    splitOutline(polys);
 
     std::vector<Segment> segments;
     for (size_t poly_idx = 0; poly_idx < polys.size(); poly_idx++)
@@ -554,6 +568,9 @@ void SkeletalTrapezoidation::generateToolpaths(std::vector<VariableWidthLines> &
 #ifdef ARACHNE_DEBUG
     export_graph_to_svg(debug_out_path("ST-generateExtraRibs-final-%d.svg", iRun), this->graph, this->outline);
 #endif
+
+    // ORCA: after the last ribs are added, so every quad gets its kind.
+    classifyQuads();
 
     generateSegments();
 
@@ -1764,6 +1781,10 @@ void SkeletalTrapezoidation::generateJunctions(ptr_vector_t<BeadingPropagation>&
             continue;
         }
 
+        // ORCA: only the quads next to the limit use this edge, they place their walls themselves.
+        if (quadKind(edge) != QuadKind::Normal && quadKind(edge->twin) != QuadKind::Normal)
+            continue;
+
         Beading* beading = &getOrCreateBeading(edge->to, node_beadings)->beading;
         edge_junctions.emplace_back(std::make_shared<LineJunctions>());
         edge_.data.setExtrusionJunctions(edge_junctions.back());  // initialization
@@ -1974,6 +1995,12 @@ void SkeletalTrapezoidation::connectJunctions(ptr_vector_t<LineJunctions>& edge_
         bool new_domain_start = true;
         do
         {
+            // ORCA: next to the limit the walls are placed by generateLimitWalls().
+            if (quadKind(quad_start) != QuadKind::Normal) {
+                unprocessed_quad_starts.erase(quad_start);
+                continue;
+            }
+
             edge_t* quad_end = quad_start;
             while (quad_end->next)
             {
@@ -2072,6 +2099,9 @@ void SkeletalTrapezoidation::connectJunctions(ptr_vector_t<LineJunctions>& edge_
         }
         while(quad_start = quad_start->getNextUnconnected(), quad_start != poly_domain_start);
     }
+
+    // ORCA: while the junctions of the usual walls still exist.
+    generateLimitWalls();
 }
 
 void SkeletalTrapezoidation::generateLocalMaximaSingleBeads()
@@ -2087,6 +2117,16 @@ void SkeletalTrapezoidation::generateLocalMaximaSingleBeads()
         Beading& beading = node.data.getBeading()->beading;
         if (beading.bead_widths.size() % 2 == 1 && node.isLocalMaximum(true) && !node.isCentral())
         {
+            // ORCA: not next to the limit.
+            bool next_to_limit = false;
+            const edge_t *edge = node.incident_edge;
+            do {
+                next_to_limit |= quadKind(edge) != QuadKind::Normal;
+                edge = edge->twin->next;
+            } while (edge && edge != node.incident_edge);
+            if (next_to_limit)
+                continue;
+
             const size_t inset_index = beading.bead_widths.size() / 2;
             constexpr bool is_odd = true;
             if (inset_index >= generated_toolpaths.size())
@@ -2113,6 +2153,787 @@ void SkeletalTrapezoidation::generateLocalMaximaSingleBeads()
 //
 // ^^^^^^^^^^^^^^^^^^^^^
 //  TOOLPATH GENERATION
+// =====================
+//  ORCA: WALLS ONLY ALONG THE EDGES BORDERING AIR
+// vvvvvvvvvvvvvvvvvvvvv
+//
+
+bool SkeletalTrapezoidation::otherRegionOutside(const Point &p, const Vec2d &outward) const
+{
+    // Not across another edge of the outline, e.g. at a sharp corner.
+    const Point from(p + (outward * 10.).cast<coord_t>());
+    const Point probe((p.cast<double>() + outward * double(limit_tolerance)).cast<coord_t>());
+    return input_lines.intersections_with_line<false>(Line(from, probe)).empty() && limit_boundary->outside(probe) == -1;
+}
+
+void SkeletalTrapezoidation::splitOutline(const Polygons &polys)
+{
+    input_lines = AABBTreeLines::LinesDistancer<Line>();
+    segment_splits.clear();
+    outline_parts.clear();
+    if (limit_boundary == nullptr || limit_inset_count == 0)
+        return;
+    input_lines = AABBTreeLines::LinesDistancer<Line>(to_lines(polys));
+
+    const double step       = scaled<double>(0.1);
+    const double min_length = scaled<double>(0.02);
+    bool         any_limit  = false;
+    for (const Polygon &poly : polys) {
+        const size_t first_part = outline_parts.size();
+        for (size_t idx = 0; idx < poly.size(); ++ idx) {
+            const Point &start  = poly[idx];
+            const Point &end    = poly[(idx + 1) % poly.size()];
+            const Vec2d  a      = start.cast<double>();
+            const Vec2d  vec    = end.cast<double>() - a;
+            const double length = vec.norm();
+            Points      &splits = segment_splits.emplace_back();
+            // The outline is on the left of its edges, the other regions are looked for on the right. The samples keep
+            // away from the vertices, where the probe would cross the next edge.
+            const Vec2d  outward  = length > 0. ? Vec2d(vec.y() / length, - vec.x() / length) : Vec2d(Vec2d::Zero());
+            const double margin   = std::min(0.5, double(limit_tolerance) / std::max(length, 1.));
+            const int    steps    = std::max(1, int(std::ceil(length * (1. - 2. * margin) / step)));
+            auto         t_at     = [margin, steps](int s) { return margin + (1. - 2. * margin) * double(s) / double(steps); };
+            auto         limit_at = [&](double t) { return otherRegionOutside(Point((a + vec * t).cast<coord_t>()), outward); };
+            // Where the edge starts or stops bordering another region, from 0 to 1 along it, and whether it does after.
+            std::vector<std::pair<double, bool>> parts{ { 0., limit_at(t_at(0)) } };
+            for (int s = 1; s <= steps; ++ s) {
+                double     t0 = t_at(s - 1);
+                double     t1 = t_at(s);
+                const bool on = limit_at(t1);
+                if (on == parts.back().second)
+                    continue;
+                for (int iter = 0; iter < 40 && (t1 - t0) * length > 10.; ++ iter) {
+                    const double t = 0.5 * (t0 + t1);
+                    (limit_at(t) == on ? t1 : t0) = t;
+                }
+                const double t = 0.5 * (t0 + t1);
+                // A part too short to matter joins the parts beside it.
+                if ((t - parts.back().first) * length >= min_length)
+                    parts.emplace_back(t, on);
+                else if (parts.size() > 1)
+                    parts.pop_back();
+                else
+                    parts.back().second = on;
+            }
+            if (parts.size() > 1 && (1. - parts.back().first) * length < min_length)
+                parts.pop_back();
+            for (size_t part_idx = 0; part_idx < parts.size(); ++ part_idx) {
+                const Point from = part_idx == 0 ? start : Point((a + vec * parts[part_idx].first).cast<coord_t>());
+                const Point to   = part_idx + 1 == parts.size() ? end : Point((a + vec * parts[part_idx + 1].first).cast<coord_t>());
+                if (part_idx > 0)
+                    splits.emplace_back(from);
+                outline_parts.push_back({ Line(from, to), ! parts[part_idx].second, 0, 0 });
+                any_limit |= parts[part_idx].second;
+            }
+        }
+        // The parts of a polygon form a ring.
+        for (size_t idx = first_part; idx < outline_parts.size(); ++ idx) {
+            outline_parts[idx].prev = idx == first_part ? outline_parts.size() - 1 : idx - 1;
+            outline_parts[idx].next = idx + 1 == outline_parts.size() ? first_part : idx + 1;
+        }
+    }
+    if (! any_limit) {
+        segment_splits.clear();
+        outline_parts.clear();
+    }
+}
+
+void SkeletalTrapezoidation::addSplitPoints(const VD::edge_type &vd_edge, const std::vector<Segment> &segments, Points &discretized) const
+{
+    if (segment_splits.empty())
+        return;
+    for (const VD::cell_type *cell : { vd_edge.cell(), vd_edge.twin()->cell() }) {
+        if (! cell->contains_segment())
+            continue;
+        const Segment &segment = Geometry::VoronoiUtils::get_source_segment(*cell, segments.begin(), segments.end());
+        const Points  &splits  = segment_splits[&segment - segments.data()];
+        const Vec2d    a       = segment.from().cast<double>();
+        const Vec2d    ab      = segment.to().cast<double>() - a;
+        if (splits.empty() || ab.squaredNorm() <= 0.)
+            continue;
+        auto param = [&a, &ab](const Point &p) { return (p.cast<double>() - a).dot(ab) / ab.squaredNorm(); };
+        const VD::cell_type *other_cell = cell == vd_edge.cell() ? vd_edge.twin()->cell() : vd_edge.cell();
+        for (const Point &split : splits) {
+            const double t = param(split);
+            for (size_t idx = 1; idx < discretized.size(); ++ idx) {
+                const double t0 = param(discretized[idx - 1]);
+                const double t1 = param(discretized[idx]);
+                if ((t - t0) * (t - t1) >= 0.)
+                    continue;
+                // The point of the edge right above the split: on a parabola as far from the split as from the source
+                // point of the other cell, else in proportion.
+                Point point;
+                if (other_cell->contains_point()) {
+                    const Vec2d focus = Geometry::VoronoiUtils::get_source_point(*other_cell, segments.begin(), segments.end()).cast<double>();
+                    const Vec2d x     = split.cast<double>();
+                    Vec2d       normal(- ab.y(), ab.x());
+                    normal.normalize();
+                    if (normal.dot(focus - x) < 0.)
+                        normal = - normal;
+                    const double height = 2. * normal.dot(focus - x);
+                    if (height <= 0.)
+                        break;
+                    point = (x + normal * ((focus - x).squaredNorm() / height)).cast<coord_t>();
+                } else
+                    point = (discretized[idx - 1].cast<double>() + (discretized[idx] - discretized[idx - 1]).cast<double>() * ((t - t0) / (t1 - t0))).cast<coord_t>();
+                // Not next to a point already there.
+                const double min_dist = scaled<double>(0.005);
+                if ((point - discretized[idx - 1]).cast<double>().norm() > min_dist && (point - discretized[idx]).cast<double>().norm() > min_dist)
+                    discretized.insert(discretized.begin() + idx, point);
+                break;
+            }
+        }
+    }
+}
+
+Line SkeletalTrapezoidation::quadSource(const edge_t *edge) const
+{
+    const edge_t *first = edge;
+    while (first->prev)
+        first = first->prev;
+    const edge_t *last = edge;
+    while (last->next)
+        last = last->next;
+    return Line(first->from->p, last->to->p);
+}
+
+bool SkeletalTrapezoidation::sourceOnLimit(const edge_t *edge) const
+{
+    const Line source = quadSource(edge);
+    // A vertex where parts meet.
+    if (source.length() <= double(SCALED_EPSILON)) {
+        bool found    = false;
+        bool on_limit = true;
+        for (size_t part_idx : outline_lines.all_lines_in_radius(source.a, double(SCALED_EPSILON))) {
+            const OutlinePart &part = outline_parts[part_idx];
+            if ((part.line.a - source.a).cast<double>().norm() <= double(SCALED_EPSILON) ||
+                (part.line.b - source.a).cast<double>().norm() <= double(SCALED_EPSILON)) {
+                found = true;
+                on_limit &= ! part.walled;
+            }
+        }
+        if (found)
+            return on_limit;
+    }
+    // Else the part it lies on.
+    const size_t part_idx = std::get<1>(outline_lines.distance_from_lines_extra<false>(source.midpoint()));
+    return part_idx < outline_parts.size() && ! outline_parts[part_idx].walled;
+}
+
+void SkeletalTrapezoidation::classifyQuads()
+{
+    quad_kinds.clear();
+    one_sided_beads.clear();
+    if (outline_parts.empty())
+        return;
+
+    // The parts of the outline: all of them, the walled ones and the ones on the limit.
+    Lines all, walled, limit;
+    for (const OutlinePart &part : outline_parts) {
+        all.emplace_back(part.line);
+        (part.walled ? walled : limit).emplace_back(part.line);
+    }
+    outline_lines = AABBTreeLines::LinesDistancer<Line>(std::move(all));
+    walled_lines  = AABBTreeLines::LinesDistancer<Line>(std::move(walled));
+    limit_lines   = AABBTreeLines::LinesDistancer<Line>(std::move(limit));
+
+    // A quad is on the limit if its source is.
+    for (edge_t &edge : graph.edges)
+        if (! edge.prev)
+            quad_kinds[&edge] = sourceOnLimit(&edge) ? QuadKind::Limit : QuadKind::Normal;
+    // A quad whose middle edges border a quad on the limit faces the limit. Its first and last edges only border the quads
+    // beside it along the outline: there the usual walls reach the quads next to the limit and go on in them.
+    for (auto &[quad_start, kind] : quad_kinds)
+        if (kind == QuadKind::Normal)
+            for (const edge_t *edge = quad_start->next; edge && edge->next; edge = edge->next)
+                if (quadKind(edge->twin) == QuadKind::Limit) {
+                    kind = QuadKind::OneSided;
+                    break;
+                }
+    // So does a walled quad with a node as far from the limit as from its walled part, without an opposite walled part
+    // that far: there Arachne spreads its beads up to the limit as if the limit had walls too.
+    auto filled_to_limit = [this](const node_t *node) {
+        const double R = double(node->data.distance_to_boundary);
+        return R > scaled<double>(0.001) && std::abs(limitDistance(node->p) - R) <= scaled<double>(0.02) && ! opposedWalls(node->p, R);
+    };
+    for (auto &[quad_start, kind] : quad_kinds)
+        if (kind == QuadKind::Normal)
+            for (const edge_t *edge = quad_start; edge->next; edge = edge->next)
+                if (filled_to_limit(edge->to)) {
+                    kind = QuadKind::OneSided;
+                    break;
+                }
+
+    // The area of the quads next to the limit.
+    Polygons area;
+    for (const auto &[quad_start, kind] : quad_kinds)
+        if (kind != QuadKind::Normal) {
+            Polygon &quad = area.emplace_back();
+            quad.points.emplace_back(quad_start->from->p);
+            for (const edge_t *edge = quad_start; edge; edge = edge->next)
+                quad.points.emplace_back(edge->to->p);
+            quad.make_counter_clockwise();
+        }
+    limit_area = AABBTreeLines::LinesDistancer<Line>(to_lines(union_ex(area)));
+
+    // The walls next to the limit, at their nominal distance and width. The last one is the infill boundary.
+    const coord_t max_bead_count = 2 * coord_t(limit_inset_count);
+    const Beading nominal        = beading_strategy.compute(beading_strategy.getOptimalThickness(max_bead_count), max_bead_count);
+    for (size_t idx = 0; idx <= limit_inset_count && idx < nominal.toolpath_locations.size(); ++ idx)
+        one_sided_beads.emplace_back(nominal.toolpath_locations[idx], nominal.bead_widths[idx]);
+}
+
+SkeletalTrapezoidation::QuadKind SkeletalTrapezoidation::quadKind(const edge_t *edge) const
+{
+    if (quad_kinds.empty())
+        return QuadKind::Normal;
+    while (edge->prev)
+        edge = edge->prev;
+    const auto it = quad_kinds.find(edge);
+    return it == quad_kinds.end() ? QuadKind::Normal : it->second;
+}
+
+double SkeletalTrapezoidation::wallDistance(const Point &p) const
+{
+    return walled_lines.get_lines().empty() ? std::numeric_limits<double>::max() : walled_lines.distance_from_lines<false>(p);
+}
+
+double SkeletalTrapezoidation::limitDistance(const Point &p) const
+{
+    return limit_lines.get_lines().empty() ? std::numeric_limits<double>::max() : limit_lines.distance_from_lines<false>(p);
+}
+
+bool SkeletalTrapezoidation::inLimitArea(const Point &p) const
+{
+    return limit_area.outside(p) == -1;
+}
+
+Vec2d SkeletalTrapezoidation::footOn(const Point &p, size_t &source) const
+{
+    const auto [nearest_dist, nearest_idx, nearest_foot] = walled_lines.distance_from_lines_extra<false>(p);
+    if (source >= walled_lines.get_lines().size()) {
+        source = nearest_idx;
+        return nearest_foot;
+    }
+    Point        foot;
+    const double source_dist = std::sqrt(walled_lines.get_line(source).distance_to_squared(p, &foot));
+    if (nearest_dist < source_dist - scaled<double>(0.005)) {
+        source = nearest_idx;
+        return nearest_foot;
+    }
+    return foot.cast<double>();
+}
+
+bool SkeletalTrapezoidation::wallFits(const Point &p, const Vec2d &foot, double dist, coord_t width) const
+{
+    const Vec2d  away   = p.cast<double>() - foot;
+    const double length = away.norm();
+    if (length < EPSILON)
+        return true;
+    // Both walls reach that far, less a quarter wall for rounding. The nearest edge hit within that reach decides:
+    // a walled one has walls of its own, one on the limit has none.
+    const double reach = dist + 0.75 * double(width);
+    const Line   ray(p, Point((p.cast<double>() + away * (reach / length)).cast<coord_t>()));
+    double       nearest = std::numeric_limits<double>::max();
+    bool         walled  = false;
+    for (const auto &[hit, part_idx] : outline_lines.intersections_with_line<false>(ray)) {
+        const double d = (hit - p).cast<double>().norm();
+        if (d < nearest) {
+            nearest = d;
+            walled  = outline_parts[part_idx].walled;
+        }
+    }
+    return ! walled;
+}
+
+bool SkeletalTrapezoidation::onRidge(const Point &p, double dist, coord_t width, Point &middle, Vec2d &along) const
+{
+    const double tolerance = 0.25 * double(width);
+    double       d1 = 0., d2 = 0.;
+    Vec2d        f1 = Vec2d::Zero(), f2 = Vec2d::Zero();
+    middle = p;
+    for (int iter = 0; iter < 3; ++ iter) {
+        // The nearest walled point, and the nearest one on the opposite side.
+        const auto [nearest_dist, nearest_idx, nearest_foot] = walled_lines.distance_from_lines_extra<false>(middle);
+        if (nearest_dist < EPSILON || nearest_dist > dist + tolerance)
+            return false;
+        const Vec2d m  = middle.cast<double>();
+        const Vec2d u1 = (nearest_foot - m) / nearest_dist;
+        d1 = nearest_dist;
+        f1 = nearest_foot;
+        d2 = std::numeric_limits<double>::max();
+        for (size_t idx : walled_lines.all_lines_in_radius(middle, dist + tolerance)) {
+            Point        foot;
+            const double d = std::sqrt(walled_lines.get_line(idx).distance_to_squared(middle, &foot));
+            if (d > EPSILON && d < d2 && u1.dot((foot.cast<double>() - m) / d) < -0.5) {
+                d2 = d;
+                f2 = foot.cast<double>();
+            }
+        }
+        if (d2 == std::numeric_limits<double>::max())
+            return false;
+        // Midway between the two.
+        middle = (m + u1 * (0.5 * (d1 - d2))).cast<coord_t>();
+    }
+    if (std::abs(d1 - dist) > tolerance || std::abs(d2 - dist) > tolerance)
+        return false;
+    along = Vec2d(f1.y() - f2.y(), f2.x() - f1.x()).normalized();
+    return true;
+}
+
+bool SkeletalTrapezoidation::opposedWalls(const Point &p, double dist) const
+{
+    const double       tolerance = scaled<double>(0.02);
+    std::vector<Vec2d> directions;
+    for (size_t idx : walled_lines.all_lines_in_radius(p, dist + tolerance)) {
+        Point        foot;
+        const double d = std::sqrt(walled_lines.get_line(idx).distance_to_squared(p, &foot));
+        if (d > EPSILON && std::abs(d - dist) <= tolerance)
+            directions.emplace_back((foot.cast<double>() - p.cast<double>()) / d);
+    }
+    for (size_t i = 0; i < directions.size(); ++ i)
+        for (size_t j = i + 1; j < directions.size(); ++ j)
+            if (directions[i].dot(directions[j]) < -0.5)
+                return true;
+    return false;
+}
+
+bool SkeletalTrapezoidation::walkLimit(const Point &hit, double dist, bool forward, Points &points, Point &leave, size_t &leave_source) const
+{
+    const double step      = scaled<double>(0.1);
+    const size_t start_idx = std::get<1>(outline_lines.distance_from_lines_extra<false>(hit));
+    if (start_idx >= outline_parts.size() || outline_parts[start_idx].walled)
+        return false;
+    Point start;
+    outline_parts[start_idx].line.distance_to_squared(hit, &start);
+    points.emplace_back(start);
+    Point  from     = start;
+    size_t part_idx = start_idx;
+    for (size_t count = 0; count <= outline_parts.size(); ++ count) {
+        const OutlinePart &part = outline_parts[part_idx];
+        if (part.walled)
+            return false;
+        // Back where it started, all around a polygon on the limit.
+        const bool   back   = count > 0 && part_idx == start_idx;
+        const Point  to     = back ? start : forward ? part.line.b : part.line.a;
+        const Vec2d  a      = from.cast<double>();
+        const Vec2d  vec    = (to - from).cast<double>();
+        const double length = vec.norm();
+        const int    steps  = std::max(1, int(std::ceil(length / step)));
+        auto         leaves = [&](double t) { return wallDistance(Point((a + vec * t).cast<coord_t>())) < dist; };
+        for (int s = 1; s <= steps; ++ s) {
+            double t0 = double(s - 1) / steps;
+            double t1 = double(s) / steps;
+            if (! leaves(t1))
+                continue;
+            for (int iter = 0; iter < 40 && (t1 - t0) * length > 10.; ++ iter) {
+                const double t = 0.5 * (t0 + t1);
+                (leaves(t) ? t1 : t0) = t;
+            }
+            leave        = (a + vec * t0).cast<coord_t>();
+            leave_source = std::get<1>(walled_lines.distance_from_lines_extra<false>(Point((a + vec * t1).cast<coord_t>())));
+            points.emplace_back(leave);
+            return true;
+        }
+        points.emplace_back(to);
+        if (back)
+            return false;
+        from     = to;
+        part_idx = forward ? part.next : part.prev;
+    }
+    return false;
+}
+
+Points SkeletalTrapezoidation::traceLimitLine(const LimitLine &line, const AABBTreeLines::LinesDistancer<Line> *avoid, double avoid_dist,
+                                              bool &left_area, bool *first_goes, size_t *end_source) const
+{
+    const double step     = scaled<double>(0.05);
+    const double on_limit = scaled<double>(0.001);
+    // A wall stays half its width away from the limit, the infill boundary reaches it.
+    const double cut      = line.kind == LineKind::Boundary ? 0. : 0.5 * double(line.width);
+    const bool   odd      = line.kind == LineKind::Odd;
+    size_t       source   = line.source;
+    left_area = false;
+    if (first_goes != nullptr)
+        *first_goes = false;
+    if (end_source != nullptr)
+        *end_source = line.source;
+
+    // The point of the line next to p, and the direction along the line there. A wall or the infill boundary goes with
+    // its walled part on the side line.side, a middle wall on the way it came.
+    auto project = [&](const Point &p, Point &on_line, Vec2d &along) {
+        if (odd)
+            return onRidge(p, line.dist, line.width, on_line, along);
+        const Vec2d  foot   = footOn(p, source);
+        const Vec2d  to_p   = p.cast<double>() - foot;
+        const double length = to_p.norm();
+        if (length < EPSILON)
+            return false;
+        on_line = (foot + to_p * (line.dist / length)).cast<coord_t>();
+        along   = Vec2d(- to_p.y(), to_p.x()) * (double(line.side) / length);
+        return true;
+    };
+    enum class State { Goes, Limit, Left, Ends };
+    auto state_at = [&](const Point &p, double travelled) {
+        if (line.kind == LineKind::Boundary && limitDistance(p) <= on_limit)
+            return State::Limit;
+        if (! inLimitArea(p))
+            return State::Left;
+        if (limitDistance(p) < cut)
+            return State::Ends;
+        if (line.kind == LineKind::Wall) {
+            size_t      fit_source = source;
+            const Vec2d foot       = footOn(p, fit_source);
+            if (! wallFits(p, foot, line.dist, line.width))
+                return State::Ends;
+        }
+        // Another piece of this wall is already there.
+        if (avoid != nullptr && travelled > avoid_dist && avoid->distance_from_lines<false>(p) < avoid_dist)
+            return State::Ends;
+        return State::Goes;
+    };
+
+    Points points{ line.start };
+    Point  current = line.start;
+    Vec2d  dir     = line.dir;
+    if (! odd) {
+        Point on_line;
+        if (! project(line.start, on_line, dir))
+            return points;
+    }
+    double travelled  = 0.;
+    bool   after_walk = false;
+    for (size_t iter = 0; iter < 200000; ++ iter) {
+        Point ahead((current.cast<double>() + dir * step).cast<coord_t>());
+        Point next;
+        Vec2d along;
+        bool  projected = project(ahead, next, along);
+        // At a corner of the line the step comes back to the corner: on along the line beyond it.
+        if (projected && ! odd && (next - current).cast<double>().norm() < 0.1 * step) {
+            Point on_line;
+            Vec2d beyond;
+            if (project(current, on_line, beyond)) {
+                ahead     = (current.cast<double>() + beyond * step).cast<coord_t>();
+                projected = project(ahead, next, along);
+            }
+        }
+        State state = projected ? state_at(next, travelled) : State::Ends;
+        if (iter == 0 && first_goes != nullptr)
+            *first_goes = state == State::Goes;
+        // Right after a walk along the limit it goes on away from the limit, or ends.
+        if (after_walk && state != State::Goes)
+            break;
+        after_walk = false;
+        if (state != State::Goes) {
+            // Where it stops, between current and next.
+            Point inside  = current;
+            Point outside = projected ? next : ahead;
+            for (int i = 0; i < 40 && (outside - inside).cast<double>().norm() > 10.; ++ i) {
+                const Point half((0.5 * (inside.cast<double>() + outside.cast<double>())).cast<coord_t>());
+                Point       middle;
+                Vec2d       middle_along;
+                const bool  middle_projected = project(half, middle, middle_along);
+                const State middle_state     = middle_projected ? state_at(middle, travelled) : State::Ends;
+                if (middle_state == State::Goes)
+                    inside = middle;
+                else {
+                    outside = middle_projected ? middle : half;
+                    state   = middle_state;
+                }
+            }
+            if (inside != current)
+                points.emplace_back(inside);
+            if (state != State::Limit) {
+                left_area = state == State::Left;
+                break;
+            }
+            // The infill boundary goes on along the limit with the infill on the same side (the outline has its inside
+            // on the left), then along its line again from where the walled part that comes closer is.
+            Point leave;
+            if (! walkLimit(outside, line.dist, line.side < 0, points, leave, source) || ! project(leave, next, dir))
+                break;
+            current    = leave;
+            after_walk = true;
+            continue;
+        }
+        // No way on.
+        const double moved = (next - current).cast<double>().norm();
+        if (moved < 0.1 * step)
+            break;
+        dir = odd && along.dot(dir) < 0. ? Vec2d(- along) : along;
+        travelled += moved;
+        points.emplace_back(next);
+        current = next;
+        // Around and back where it started.
+        if (travelled > 4. * step && (current - line.start).cast<double>().norm() < step) {
+            points.emplace_back(line.start);
+            break;
+        }
+    }
+    if (end_source != nullptr)
+        *end_source = source;
+    return points;
+}
+
+void SkeletalTrapezoidation::addLimitLine(Points points, const LimitLine &line)
+{
+    if (points.size() < 2)
+        return;
+    // The walled parts on the left, as with the usual walls and infill boundary.
+    const bool is_odd = line.kind == LineKind::Odd;
+    if (! is_odd && line.side < 0)
+        std::reverse(points.begin(), points.end());
+    const coord_t width = line.width;
+    const size_t  index = line.index;
+    for (size_t idx = 1; idx < points.size(); ++ idx)
+        addToolpathSegment(ExtrusionJunction(points[idx - 1], width, index), ExtrusionJunction(points[idx], width, index),
+                           is_odd, idx == 1, false, false);
+}
+
+void SkeletalTrapezoidation::generateLimitWalls()
+{
+    if (quad_kinds.empty() || one_sided_beads.empty())
+        return;
+    const coord_t ref_width     = one_sided_beads.front().second;
+    const size_t  boundary_idx  = one_sided_beads.size() - 1;
+    const double  boundary_dist = double(one_sided_beads.back().first);
+
+    // The lines placed so far: the walls by index, and the infill boundary. A wall ends where it runs into one of its
+    // index, they would overlap.
+    struct Placed
+    {
+        Lines                               lines;
+        AABBTreeLines::LinesDistancer<Line> distancer;
+    };
+    std::map<std::pair<size_t, bool>, Placed> placed;
+    auto placed_like = [&placed](const LimitLine &line) -> const AABBTreeLines::LinesDistancer<Line>* {
+        const auto it = placed.find({ line.index, line.kind == LineKind::Boundary });
+        return it == placed.end() ? nullptr : &it->second.distancer;
+    };
+    auto place = [&](const Points &points, const LimitLine &line) {
+        if (points.size() < 2)
+            return;
+        Placed &lines_placed = placed[{ line.index, line.kind == LineKind::Boundary }];
+        for (size_t idx = 1; idx < points.size(); ++ idx)
+            lines_placed.lines.emplace_back(points[idx - 1], points[idx]);
+        lines_placed.distancer = AABBTreeLines::LinesDistancer<Line>(lines_placed.lines);
+        addLimitLine(points, line);
+    };
+    // Less than the distance between two walls of one index side by side, more than between two pieces of one wall.
+    auto avoid_dist_of = [ref_width](const LimitLine &line) { return 0.75 * double(line.kind == LineKind::Boundary ? ref_width : line.width); };
+
+    if (! walled_lines.get_lines().empty()) {
+        // The usual walls reaching the quads next to the limit: their junctions on the edges between those and a usual quad.
+        std::vector<LimitLine> starts;
+        for (edge_t &edge : graph.edges) {
+            if (! edge.data.hasExtrusionJunctions())
+                continue;
+            const bool normal = quadKind(&edge) == QuadKind::Normal;
+            if (normal == (quadKind(edge.twin) == QuadKind::Normal))
+                continue;
+            // Into the quad next to the limit: from the middle of the edge to the middle of that quad.
+            const edge_t *quad_start = normal ? edge.twin : &edge;
+            while (quad_start->prev)
+                quad_start = quad_start->prev;
+            Vec2d  centre = quad_start->from->p.cast<double>();
+            size_t count  = 1;
+            for (const edge_t *quad_edge = quad_start; quad_edge; quad_edge = quad_edge->next, ++ count)
+                centre += quad_edge->to->p.cast<double>();
+            Vec2d inward = centre / double(count) - 0.5 * (edge.from->p.cast<double>() + edge.to->p.cast<double>());
+            if (inward.norm() < EPSILON)
+                continue;
+            inward.normalize();
+            // The walled part the usual walls of the usual quad keep their distance from.
+            const size_t source = std::get<1>(walled_lines.distance_from_lines_extra<false>(quadSource(normal ? &edge : edge.twin).midpoint()));
+            node_t        *upper   = edge.to->data.distance_to_boundary >= edge.from->data.distance_to_boundary ? edge.to : edge.from;
+            const Beading *beading = upper->data.hasBeading() ? &upper->data.getBeading()->beading : nullptr;
+            for (const ExtrusionJunction &junction : *edge.data.getExtrusionJunctions()) {
+                // The middle wall of an odd number of walls lies on the medial axis, at the upper node of the edge.
+                const bool is_odd = junction.w > 0 && beading != nullptr && junction.p == upper->p && beading->toolpath_locations.size() % 2 == 1 &&
+                                    junction.perimeter_index == beading->toolpath_locations.size() / 2;
+                LimitLine start;
+                start.start  = junction.p;
+                start.dir    = inward;
+                start.source = source;
+                start.dist   = std::sqrt(walled_lines.get_line(source).distance_to_squared(junction.p));
+                start.width  = junction.w;
+                start.index  = junction.perimeter_index;
+                start.kind   = is_odd ? LineKind::Odd : junction.w == 0 ? LineKind::Boundary : LineKind::Wall;
+                // The infill boundaries of two usual quads meeting at a node go on as two lines. Walls meeting there are one.
+                if (start.kind != LineKind::Boundary &&
+                    std::any_of(starts.begin(), starts.end(), [&start](const LimitLine &other) {
+                        return other.kind == start.kind && other.index == start.index &&
+                               (other.start - start.start).cast<double>().norm() < scaled<double>(0.01);
+                    }))
+                    continue;
+                // A middle wall starts along the middle, into the quad next to the limit.
+                if (is_odd) {
+                    Point middle;
+                    Vec2d along;
+                    if (! onRidge(junction.p, start.dist, start.width, middle, along))
+                        continue;
+                    start.dir = along.dot(inward) < 0. ? Vec2d(- along) : along;
+                }
+                starts.emplace_back(start);
+            }
+        }
+        // Each usual wall goes on next to the limit. Where it comes back to the usual walls, it joins the end of the
+        // same wall there, which then does not go on by itself.
+        for (LimitLine &start : starts) {
+            if (start.used)
+                continue;
+            start.used = true;
+            const AABBTreeLines::LinesDistancer<Line> *avoid = start.kind == LineKind::Boundary ? nullptr : placed_like(start);
+            bool   left_area  = false;
+            size_t end_source = start.source;
+            Points points;
+            if (start.kind == LineKind::Odd)
+                points = traceLimitLine(start, avoid, avoid_dist_of(start), left_area);
+            else {
+                // On the side where its first step goes into the quads next to the limit. If both do, the one facing
+                // into the quad next to the limit.
+                LimitLine other_side = start;
+                other_side.side      = - 1;
+                bool   goes = false, other_goes = false, other_left_area = false;
+                size_t other_end_source = start.source;
+                Points one   = traceLimitLine(start, avoid, avoid_dist_of(start), left_area, &goes, &end_source);
+                Points other = traceLimitLine(other_side, avoid, avoid_dist_of(start), other_left_area, &other_goes, &other_end_source);
+                if (goes == other_goes) {
+                    if (! goes) {
+                        // It cannot go on, but another line may still end there.
+                        start.used = false;
+                        continue;
+                    }
+                    Point foot;
+                    walled_lines.get_line(start.source).distance_to_squared(start.start, &foot);
+                    const Vec2d to_p = (start.start - foot).cast<double>();
+                    goes = Vec2d(- to_p.y(), to_p.x()).dot(start.dir) >= 0.;
+                }
+                if (! goes) {
+                    start.side = - 1;
+                    one        = std::move(other);
+                    left_area  = other_left_area;
+                    end_source = other_end_source;
+                }
+                points = std::move(one);
+            }
+            if (left_area) {
+                // The end of the same line: near, at about the same distance, and preferably from the same walled part.
+                LimitLine *end  = nullptr;
+                double     best = std::numeric_limits<double>::max();
+                for (LimitLine &other : starts) {
+                    if (other.used || other.index != start.index || other.kind != start.kind)
+                        continue;
+                    const double width = double(std::max({ start.width, other.width, ref_width }));
+                    const double dist  = (other.start - points.back()).cast<double>().norm();
+                    const double rank  = dist + (other.source == end_source ? 0. : 2. * width);
+                    if (dist <= 2. * width && std::abs(other.dist - start.dist) <= 0.5 * width && rank < best) {
+                        best = rank;
+                        end  = &other;
+                    }
+                }
+                if (end != nullptr) {
+                    points.emplace_back(end->start);
+                    end->used = true;
+                }
+            }
+            place(points, start);
+        }
+
+        // Where no usual wall comes, the walls and the infill boundary lie at their nominal distance from the walled
+        // sources facing the limit.
+        for (size_t bead_idx = 0; bead_idx < one_sided_beads.size(); ++ bead_idx)
+            for (const auto &[quad_start, quad_kind] : quad_kinds) {
+                if (quad_kind != QuadKind::OneSided)
+                    continue;
+                LimitLine line;
+                line.dist  = double(one_sided_beads[bead_idx].first);
+                line.width = one_sided_beads[bead_idx].second;
+                line.index = bead_idx;
+                line.kind  = bead_idx == boundary_idx ? LineKind::Boundary : LineKind::Wall;
+                // The point of the line facing the middle of the source.
+                const Line source = quadSource(quad_start);
+                Vec2d      centre = quad_start->from->p.cast<double>();
+                size_t     count  = 1;
+                for (const edge_t *quad_edge = quad_start; quad_edge; quad_edge = quad_edge->next, ++ count)
+                    centre += quad_edge->to->p.cast<double>();
+                const Vec2d middle = source.midpoint().cast<double>();
+                Vec2d       normal = source.length() > double(SCALED_EPSILON) ? Vec2d(- double(source.vector().y()), double(source.vector().x())) :
+                                                                                 Vec2d(centre / double(count) - middle);
+                if (normal.norm() < EPSILON)
+                    continue;
+                normal.normalize();
+                if (normal.dot(centre / double(count) - middle) < 0.)
+                    normal = - normal;
+                line.start  = (middle + normal * line.dist).cast<coord_t>();
+                line.source = std::get<1>(walled_lines.distance_from_lines_extra<false>(source.midpoint()));
+                size_t      foot_source = line.source;
+                const Vec2d foot        = footOn(line.start, foot_source);
+                // Where the line of this source goes on, and no line of this index and kind is near.
+                const AABBTreeLines::LinesDistancer<Line> *nearby = placed_like(line);
+                if (foot_source != line.source || wallDistance(line.start) < line.dist - scaled<double>(0.001) || ! inLimitArea(line.start) ||
+                    (line.kind == LineKind::Wall && (limitDistance(line.start) < 0.5 * double(line.width) || ! wallFits(line.start, foot, line.dist, line.width))) ||
+                    (nearby != nullptr && nearby->distance_from_lines<false>(line.start) < avoid_dist_of(line)))
+                    continue;
+                // Both ways from there: with the walled part on the left, and back with it on the right.
+                const AABBTreeLines::LinesDistancer<Line> *avoid = line.kind == LineKind::Boundary ? nullptr : nearby;
+                bool   left_area = false;
+                Points points    = traceLimitLine(line, avoid, avoid_dist_of(line), left_area);
+                if (points.size() < 3 || points.front() != points.back()) {
+                    LimitLine back = line;
+                    back.side      = - 1;
+                    Points back_points = traceLimitLine(back, avoid, avoid_dist_of(line), left_area);
+                    std::reverse(back_points.begin(), back_points.end());
+                    back_points.pop_back();
+                    points.insert(points.begin(), back_points.begin(), back_points.end());
+                }
+                // An infill boundary running into one already placed would enclose the same infill again.
+                if (line.kind == LineKind::Boundary && nearby != nullptr &&
+                    std::any_of(points.begin(), points.end(), [nearby, ref_width](const Point &p) { return nearby->distance_from_lines<false>(p) < 0.5 * double(ref_width); }))
+                    continue;
+                place(points, line);
+            }
+    }
+
+    // A polygon all on the limit and farther than the infill boundary from the walled parts is infill boundary all
+    // around, unless an infill boundary already runs along it.
+    std::vector<bool> visited(outline_parts.size(), false);
+    for (size_t first = 0; first < outline_parts.size(); ++ first) {
+        if (visited[first])
+            continue;
+        Points ring;
+        bool   all_around = true;
+        for (size_t part_idx = first; ! visited[part_idx]; part_idx = outline_parts[part_idx].next) {
+            visited[part_idx] = true;
+            const OutlinePart &part = outline_parts[part_idx];
+            ring.emplace_back(part.line.a);
+            const Vec2d  a      = part.line.a.cast<double>();
+            const Vec2d  vec    = part.line.vector().cast<double>();
+            const int    steps  = std::max(1, int(std::ceil(vec.norm() / scaled<double>(0.1))));
+            for (int s = 0; s < steps && all_around; ++ s)
+                all_around = wallDistance(Point((a + vec * (double(s) / steps)).cast<coord_t>())) >= boundary_dist;
+            all_around &= ! part.walled;
+        }
+        LimitLine line;
+        line.index = boundary_idx;
+        line.kind  = LineKind::Boundary;
+        const AABBTreeLines::LinesDistancer<Line> *nearby = placed_like(line);
+        if (! all_around || ring.size() < 3 ||
+            (nearby != nullptr && std::any_of(ring.begin(), ring.end(), [nearby](const Point &p) { return nearby->distance_from_lines<false>(p) < scaled<double>(0.001); })))
+            continue;
+        // The infill on the right, as with the usual infill boundary: against the outline, which has its inside on the left.
+        const Point ring_start = ring.front();
+        ring.emplace_back(ring_start);
+        std::reverse(ring.begin(), ring.end());
+        for (size_t idx = 1; idx < ring.size(); ++ idx)
+            addToolpathSegment(ExtrusionJunction(ring[idx - 1], 0, boundary_idx), ExtrusionJunction(ring[idx], 0, boundary_idx),
+                               false, idx == 1, false, false);
+    }
+}
+
+//
+// ^^^^^^^^^^^^^^^^^^^^^
+//  ORCA: WALLS ONLY ALONG THE EDGES BORDERING AIR
 // =====================
 //
 

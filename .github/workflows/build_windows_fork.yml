@@ -1,0 +1,21 @@
+name: Build Windows x64 (fork)
+
+# Builds only the Windows x64 installer of the branch chosen when it is run from Actions.
+on:
+  workflow_dispatch:
+
+jobs:
+  build_windows:
+    name: Build Windows x64
+    permissions:
+      actions: write
+      contents: write
+      id-token: write
+    uses: ./.github/workflows/build_check_cache.yml
+    with:
+      os: windows-latest
+      arch: x64
+      compiler: clang
+      build-deps-only: false
+      force-build: false
+    secrets: inherit
